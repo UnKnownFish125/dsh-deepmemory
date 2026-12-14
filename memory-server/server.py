@@ -44,6 +44,7 @@ HTTP API (JSON):
   POST /v1/assertions/<id>/revoke   {origin_id?, note?}  —— status→revoked + 事件
 """
 
+import re
 import json
 import math
 import os
@@ -1352,7 +1353,7 @@ def rrf_fuse(ranked_lists):
     return sorted(fused.items(), key=lambda kv: -kv[1])
 
 
-def apply_weighting(fused, now=None, include_archived=False):
+def apply_weighting(fused, now=None, include_archived=False, query=""):
     if not fused:
         return []
     alpha = cfg_float("fusion_strategy.alpha", ALPHA)
@@ -1385,12 +1386,35 @@ def apply_weighting(fused, now=None, include_archived=False):
         norm = rrf / max_score
         final = alpha * norm + beta * importance + gamma * recency
         # 偏好/高重要性记忆保底：relevance 弱时不被语义不匹配淹没（用户约定、校验规则类记忆保持曝光）
+        # 改进①：泛化偏好降权——preference 的保底只在查询确有相关性时生效；
+        # 与主题词零命中的泛化偏好（“喜欢中文/先方案后实施”）不再靠 +0.35 挤占 top-k。
         mtype = str(r["type"] or "")
+        pref_min_rel = cfg_float("ranking.preference_boost_min_relevance", 0.15)
         if mtype == "preference" and importance >= 0.7:
-            final += 0.35 * importance
+            if norm >= pref_min_rel:
+                final += 0.35 * importance
+            else:
+                final *= cfg_float("ranking.generic_preference_demote_factor", 0.5)
         elif importance >= 0.7:
             final += 0.18 * importance
+        # 改进③：任务型查询重排——任务动词查询时，正文/key_facts 命中更多查询词的候选加权
+        if query:
+            _tq = str(query)
+            if re.search(r"(重启|检查|恢复|评测|写入|迁移|部署|清理|准备|核对|验证|跑法|流程|步骤|先|之前|确保)", _tq):
+                _raw = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", _tq)
+                terms = []
+                for _run in _raw:
+                    if re.match(r"[A-Za-z0-9_]+", _run):
+                        if len(_run) >= 2: terms.append(_run.lower())
+                    elif len(_run) >= 2:
+                        # 中文按 2-gram 切词，避免把整句当一个 token
+                        terms.extend(_run[i:i+2] for i in range(len(_run)-1))
+                text = (str(r["content"] or "") + " " + str(r["key_facts"] or "")).lower()
+                hits = sum(1 for t in set(terms) if t and t in text)
+                if hits:
+                    final += min(0.12, 0.04 * hits)
         item = dict(r)
+        item["relevance_norm"] = round(norm, 4)
         item["rrf_score"] = round(rrf, 4)
         item["final_score"] = round(final, 4)
         item["recency_weight"] = round(recency, 4)
@@ -1447,7 +1471,7 @@ def search_memories(
     bres = get_bm25().search(query, k * 3)
     gres = graph_search(query, k * 3, include_archived=include_archived)
     fused = rrf_fuse([vres, bres, gres])
-    weighted = apply_weighting(fused, include_archived=include_archived)
+    weighted = apply_weighting(fused, include_archived=include_archived, query=query)
     # v0.4 P0 检索门禁：mode=current 时按断言 status 过滤（"有断言→仅 adopted/unverified 无冲突；
     # 无断言→存量兼容仍召回"）。mode=history/investigate 不应用该门禁。
     sem_allowed = {}
@@ -1484,6 +1508,11 @@ def search_memories(
         out.append(item)
         if len(out) >= k:
             break
+    # 改进②：空结果阈值——最相关候选的归一化 RRF 低于阈值时不硬召回（治 no_answer 过召回）
+    min_top_rel = cfg_float("ranking.min_top_relevance", 0.0)
+    if out and min_top_rel > 0.0:
+        if float(out[0].get("relevance_norm") or 0.0) < min_top_rel:
+            return []
     # update access stats
     if out:
         now = time.time()
