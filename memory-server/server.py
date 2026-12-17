@@ -1565,6 +1565,28 @@ def add_memory(payload):
         if sc == "workspace":
             clean["scope"] = "session"
     clean.pop("dialog_scoped", None)
+    # 改进④：同作用域同内容的重复写入去重——自动抽取会把同一事实重复落库
+    # （merge_enabled=false 只关掉了“相似合并”，精确重复仍应拦掉）。命中去重时不重新 embedding。
+    if cfg_bool("fusion_strategy.dedupe_exact_content", True):
+        _scope = str(clean.get("scope") or "workspace")
+        _ws = str(clean.get("workspace_id") or "")
+        _sid = str(clean.get("session_id") or "")
+        _conn = get_conn()
+        _row = _conn.execute(
+            "SELECT id, uuid FROM documents WHERE status='active' AND storage_tier='active'"
+            " AND scope=? AND COALESCE(workspace_id,'')=? AND COALESCE(session_id,'')=? AND content=? LIMIT 1",
+            (_scope, _ws, _sid, content),
+        ).fetchone()
+        if _row:
+            _conn.execute(
+                "UPDATE documents SET importance=MAX(importance, ?), last_access_at=?, access_count=access_count+1 WHERE id=?",
+                (importance, now, _row["id"]),
+            )
+            _conn.commit()
+            _conn.close()
+            return {"id": _row["id"], "uuid": _row["uuid"], "merged": False, "duplicate": True,
+                    "saved": True, "sensitive": bool(clean.get("has_sensitive"))}
+        _conn.close()
     # 检索文本 = 摘要 + 关键事实，提升检索信息密度（对齐 living memory）
     search_text = content + (" " + key_facts if key_facts else "")
     vecs = embed_texts([search_text])

@@ -101,3 +101,39 @@ class RankingImprovementsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DedupeExactContentTest(unittest.TestCase):
+    def test_duplicate_returns_existing_without_embedding(self):
+        import server as srv
+
+        class _Row(dict):
+            def __getitem__(self, k):
+                return dict.__getitem__(self, k)
+
+        class _Cur:
+            def fetchone(self):
+                return _Row(id=99, uuid="u-99")
+
+        class _Conn:
+            def __init__(self):
+                self.upd = []
+            def execute(self, sql, params=()):
+                if "SELECT id, uuid FROM documents" in sql:
+                    return _Cur()
+                self.upd.append((sql, params))
+                return _Cur()
+            def commit(self):
+                pass
+            def close(self):
+                pass
+
+        conn = _Conn()
+        with mock.patch.object(srv, "get_conn", lambda: conn), \
+             mock.patch.object(srv, "cfg_bool", lambda key, default: True if key == "fusion_strategy.dedupe_exact_content" else bool(default)), \
+             mock.patch.object(srv, "embed_texts", side_effect=AssertionError("must not embed on duplicate")):
+            res = srv.add_memory({"content": "项目代号 ALPHA-7731", "type": "fact", "scope": "session",
+                                  "session_id": "s-1", "importance": 0.5})
+        self.assertEqual(res.get("id"), 99)
+        self.assertTrue(res.get("duplicate"))
+        self.assertTrue(any("UPDATE documents SET importance" in u[0] for u in conn.upd))
